@@ -1,0 +1,62 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/build/install",
+        "CYNODALGRAPH_BUILD_TESTS": "ON",
+        "CYNODALGRAPH_BUILD_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "minimal",
+      "inherits": "base",
+      "cacheVariables": {
+        "CYNODALGRAPH_ENABLE_UI": "OFF",
+        "CYNODALGRAPH_ENABLE_GLSL": "OFF",
+        "CYNODALGRAPH_ENABLE_HLSL": "OFF",
+        "CYNODALGRAPH_ENABLE_STDLIB": "OFF",
+        "CYNODALGRAPH_ENABLE_SPEC_LWC": "OFF",
+        "CYNODALGRAPH_ENABLE_CONTEXTS": "OFF"
+      }
+    },
+    {
+      "name": "headless",
+      "inherits": "base",
+      "cacheVariables": { "CYNODALGRAPH_ENABLE_UI": "OFF" }
+    },
+    {
+      "name": "full",
+      "inherits": "base",
+      "cacheVariables": { "CYUI_DIR": "$env{CYUI_DIR}" }
+    },
+    {
+      "name": "core",
+      "inherits": "base",
+      "cacheVariables": {
+        "CYNODALGRAPH_BUILD_GENERATOR": "OFF",
+        "CYNODALGRAPH_ENABLE_UI": "OFF",
+        "CYNODALGRAPH_ENABLE_STDLIB": "OFF",
+        "CYNODALGRAPH_ENABLE_CONTEXTS": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "minimal", "configurePreset": "minimal" },
+    { "name": "headless", "configurePreset": "headless" },
+    { "name": "full", "configurePreset": "full" },
+    { "name": "core", "configurePreset": "core" }
+  ],
+  "testPresets": [
+    { "name": "minimal", "configurePreset": "minimal", "output": { "outputOnFailure": true } },
+    { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } },
+    { "name": "full", "configurePreset": "full", "output": { "outputOnFailure": true } },
+    { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } }
+  ]
+}
