@@ -1,4 +1,6 @@
 #include "../TestSupport.h"
+#include <CyNodalGraphShader/Context.h>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -62,6 +64,51 @@ void core() {
     auto highJson = serialize(high);
     check(deserialize(highJson, restored, error), error);
     check(restored.nodes.contains(big), "64-bit IDs lost precision");
+    // Audit regressions.
+    check(!deserialize(text + std::string("\0junk", 5), restored, error),
+          "NUL-prefixed trailing data accepted");
+    NodeGraph withNull = g;
+    withNull.subgraphs["Null"] = nullptr;
+    NodeGraph nullCopy = withNull; // must not dereference the null subgraph
+    check(nullCopy.subgraphs.at("Null") == nullptr, "Null subgraph not preserved");
+    NodeGraph rr;
+    auto p = rr.constant(Value(1)), q = rr.constant(Value(2));
+    auto user = rr.add(Op::Negate, Float(), {p});
+    rr.reroutes.push_back({rr.allocateId(), rr.links.back().id, 0, 0});
+    check(rr.connect(q, user, 0, why), why);
+    check(rr.reroutes.empty(), "Replaced link kept its reroutes");
+    rr.at(user).inputs[0] = p; // host-assigned argument without a link
+    rr.remove(p);
+    check(rr.at(user).inputs[0] == 0, "Removed node still referenced by inputs");
+    check(deserialize(serialize(rr), restored, error), error);
+    NodeGraph bad = rr;
+    bad.links.push_back({bad.allocateId(), bad.at(user).pins[1].id, bad.at(q).pins[0].id});
+    check(!deserialize(serialize(bad), restored, error), "Input-to-output link accepted");
+    NodeGraph full;
+    full.restoreNextId(UINT64_MAX);
+    bool exhausted = false;
+    try {
+        full.allocateId();
+    } catch (const std::overflow_error &) {
+        exhausted = true;
+    }
+    check(exhausted, "ID allocator wrapped around");
+    // Diamond chains of If must be validated in linear time, not 2^n.
+    NodeGraph chain;
+    chain.mode = ExecutionMode::Imperative;
+    NodeId nextIf = 0;
+    for (int k = 0; k < 64; ++k) {
+        auto cond = chain.constant(Value(1), PinType{BaseType::Bool});
+        auto node = chain.add(Op::If, Float(), {cond});
+        chain.at(node).branches = {nextIf, nextIf};
+        chain.at(node).next = nextIf;
+        nextIf = node;
+    }
+    chain.entry = nextIf;
+    auto started = std::chrono::steady_clock::now();
+    (void)validateGraph(chain, GraphConstraintProfile{}, ShaderLanguage::Glsl);
+    check(std::chrono::steady_clock::now() - started < std::chrono::seconds(5),
+          "Exec validation is exponential");
 }
 #ifdef CYNG_HAS_Generator
 void backendContract(ShaderLanguage language) {
@@ -162,7 +209,58 @@ void optimizerContract() {
     success(exact);
     near(exact.ir.at(exact.ir.outputs.at("OutColor")).literal.data[0], 0, 0);
 }
+void auditRegressions() {
+    auto gen = compiler();
+    for (auto language : languages()) {
+        auto o = defaults();
+        o.language = language;
+        // Negating a negative literal must not produce `--`.
+        NodeGraph neg;
+        neg.outputs["OutColor"] = neg.add(Op::Negate, Float(), {neg.constant(Value(-2))});
+        o.optimization.profile = OptimizationProfile::O0_Debug;
+        auto negated = gen.generate(neg, o);
+        success(negated);
+        check(negated.source.find("--") == std::string::npos, "Negated literal emitted as decrement");
+        o.optimization.profile = OptimizationProfile::O2_Aggressive;
+        // A mixed constant vector condition must not fold to one operand.
+        NodeGraph sel;
+        auto cond = sel.constant(Value{1, 0}, PinType{BaseType::Bool, 2, 1});
+        auto x = sel.input("A", Float(2)), y = sel.input("B", Float(2));
+        sel.outputs["OutColor"] = sel.add(Op::Select, Float(2), {cond, x, y});
+        auto selected = gen.generate(sel, o);
+        success(selected);
+        check(std::any_of(selected.ir.instructions.begin(), selected.ir.instructions.end(),
+                          [](const Instruction &i) { return i.live && i.op == Op::Select; }),
+              "Mixed vector Select folded to one operand");
+        if (language == ShaderLanguage::Glsl)
+            check(selected.source.find("mix(") != std::string::npos, "GLSL vector Select not component-wise");
+        // Component-wise matrix product and row-major construction in GLSL.
+        NodeGraph mat;
+        PinType m3{BaseType::Float, 3, 3};
+        auto ma = mat.uniform("MA", m3);
+        auto row = mat.input("R", Float(3));
+        auto built = mat.add(Op::Construct, m3, {row, row, row}); // per-pixel: not hoisted to the preshader
+        auto product = mat.add(Op::Multiply, m3, {ma, built});
+        mat.outputs["OutColor"] = mat.add(Op::MatrixMultiply, Float(3), {product, row});
+        auto matrices = gen.generate(mat, o);
+        success(matrices);
+        if (language == ShaderLanguage::Glsl) {
+            check(matrices.source.find("matrixCompMult") != std::string::npos,
+                  "GLSL matrix Multiply is a product");
+            check(matrices.source.find("transpose(") != std::string::npos,
+                  "GLSL matrix Construct fills columns");
+        }
+    }
+    // A truncating Cast has no CPU implementation: it must stay on the GPU, not break evaluate().
+    NodeGraph cast;
+    auto u = cast.uniform("U", Float(4));
+    cast.outputs["OutColor"] = cast.add(Op::Sin, Float(3), {cast.add(Op::Cast, Float(3), {u})});
+    auto hoisted = gen.generate(cast, defaults());
+    success(hoisted);
+    (void)hoisted.preshader.evaluate({{"U", Value{1, 2, 3, 4}}});
+}
 void preshaderContract() {
+    auditRegressions();
     NodeGraph g;
     auto time = g.uniform("Time"), speed = g.uniform("Speed");
     auto multiply = g.add(Op::Multiply, Float(), {time, speed});
@@ -429,6 +527,25 @@ void emitFixtures(const std::filesystem::path &dir) {
         custom.at(code).custom.variants[language] = "return sin(a0) * 0.5 + 0.5;";
         custom.outputs["OutColor"] = code;
         save("custom", custom, defaults());
+        // Audit fixture, unoptimized so that every construct reaches the compiler: negated negative
+        // literal, bool-vector logic and Select, component-wise matrix product, row-major Construct.
+        NodeGraph audit;
+        auto uv = audit.input("UV", Float(2));
+        auto half = audit.constant(Value{0.5, 0.5}, Float(2));
+        PinType b2{BaseType::Bool, 2, 1};
+        auto lower = audit.add(Op::Less, b2, {uv, half}), upper = audit.add(Op::Greater, b2, {uv, half});
+        auto both = audit.add(Op::And, b2, {lower, audit.add(Op::Not, b2, {upper})});
+        auto either = audit.add(Op::Or, b2, {both, upper});
+        audit.outputs["Mask"] = audit.add(Op::Select, Float(2), {either, uv, half});
+        audit.outputs["Neg"] = audit.add(Op::Negate, Float(), {audit.constant(Value(-2))});
+        PinType m3{BaseType::Float, 3, 3};
+        auto row = audit.input("Row", Float(3));
+        auto built = audit.add(Op::Construct, m3, {row, row, row});
+        auto product = audit.add(Op::Multiply, m3, {audit.uniform("Basis", m3), built});
+        audit.outputs["OutColor"] = audit.add(Op::MatrixMultiply, Float(3), {product, row});
+        auto debug = defaults();
+        debug.optimization.profile = OptimizationProfile::O0_Debug;
+        save("audit", audit, debug);
         auto effects = imperativeGraph();
         auto image = effects.uniform("StorageImage", {BaseType::RWTexture2D, 1, 1, SemanticTag::None, 0});
         auto counters = effects.uniform("Counters", {BaseType::Buffer, 1, 1, SemanticTag::None, 0});
@@ -545,6 +662,46 @@ int main(int argc, char **argv) {
                 check(bridge->cacheSize() == 1, "Transpilation not cached");
                 success(gen.generate(graph, o));
                 check(bridge->cacheSize() == 1, "Cache duplicated entry");
+                // Arguments that cannot be plain one-location varyings (matrices, bools, ints after a
+                // matrix) must still produce a live, convertible callable in every direction.
+                NodeGraph typed;
+                auto m = typed.uniform("M", PinType{BaseType::Float, 3, 3});
+                auto flag = typed.uniform("Flag", PinType{BaseType::Bool});
+                auto count = typed.uniform("Count", PinType{BaseType::Int});
+                auto v = typed.input("V", Float(3));
+                auto c = typed.add(Op::CustomCode, Float(3), {m, flag, count, v});
+                auto &variants = typed.at(c).custom.variants;
+                for (auto [from, body] :
+                     {std::pair{ShaderLanguage::Glsl, std::string("return a1 ? a0 * a3 : a3 * float(a2);")},
+                      std::pair{ShaderLanguage::Hlsl,
+                                std::string("return a1 ? mul(a0, a3) : a3 * float(a2);")}}) {
+                    variants.clear();
+                    variants[from] = body;
+                    typed.outputs["OutColor"] = c;
+                    for (auto to : {ShaderLanguage::Glsl, ShaderLanguage::Hlsl}) {
+                        if (to == from)
+                            continue;
+                        auto to2 = defaults();
+                        to2.language = to;
+                        auto typedResult = gen.generate(typed, to2);
+                        success(typedResult);
+                        check(typedResult.source.find("cy_custom_") != std::string::npos,
+                              "Typed callable transpilation missing");
+                        // The complete shader embedding the converted helper must compile.
+                        CyShaderConverter::ConvertOptions verify;
+                        verify.sourceLanguage = to == ShaderLanguage::Glsl
+                                                    ? CyShaderConverter::ShaderLanguage::Glsl
+                                                    : CyShaderConverter::ShaderLanguage::Hlsl;
+                        verify.targetLanguage = CyShaderConverter::ShaderLanguage::Glsl;
+                        verify.stage = CyShaderConverter::ShaderStage::Fragment;
+                        verify.entryPoint = to2.backend.entryPoint;
+                        verify.emitReflection = false;
+                        auto compiled = native->Convert(typedResult.source, verify);
+                        for (const auto &d : compiled.diagnostics)
+                            std::cerr << d.message << '\n';
+                        check(compiled.success, "Generated shader with converted helper does not compile");
+                    }
+                }
             }
         };
 #endif

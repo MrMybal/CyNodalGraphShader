@@ -280,7 +280,8 @@ class JsonParser {
     }
     Json parse() {
         auto result = read(0);
-        if (peek())
+        peek();
+        if (pos != text.size()) // a NUL byte is data, not the end of the document
             throw std::runtime_error("Trailing JSON data");
         return result;
     }

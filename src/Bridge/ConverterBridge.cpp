@@ -66,42 +66,50 @@ std::optional<Callable> wrapCallable(std::string_view text, ShaderLanguage langu
     std::smatch match;
     if (!std::regex_search(source, match, std::regex(R"(^\s*(\w+)\s+(cy_custom_[0-9]+)\(([^)]*)\))")))
         return std::nullopt;
-    std::string resultType = match[1], name = match[2], parameters = match[3], declarations, args, signature;
+    const bool glsl = language == ShaderLanguage::Glsl;
+    std::string resultType = match[1], name = match[2], parameters = match[3], args;
+    // Every argument is built from one vec4 varying. Per-argument varyings cannot carry bool,
+    // and matrices/doubles span several locations; constructors and casts accept any numeric type.
     std::regex param(R"((\w+)\s+(a[0-9]+))");
-    std::size_t location = 0;
+    std::size_t index = 0;
     for (auto it = std::sregex_iterator(parameters.begin(), parameters.end(), param);
-         it != std::sregex_iterator(); ++it) {
-        std::string type = (*it)[1], arg = (*it)[2];
-        if (location) {
+         it != std::sregex_iterator(); ++it, ++index) {
+        std::string type = (*it)[1], lane = std::string("cy_bridge_seed.") + "xyzw"[index % 4];
+        if (index)
             args += ", ";
-            signature += ", ";
-        }
-        args += "cy_bridge_" + arg;
-        if (language == ShaderLanguage::Glsl)
-            declarations += "layout(location = " + std::to_string(location) + ") " +
-                            (type.starts_with("i") || type.starts_with("u") ? "flat " : "") + "in " + type +
-                            " cy_bridge_" + arg + ";\n";
-        else
-            signature += type + " cy_bridge_" + arg + " : TEXCOORD" + std::to_string(location);
-        ++location;
+        args += glsl ? type + "(" + lane + ")" : "(" + type + ")" + lane;
     }
-    auto call = name + "(" + args + ")";
+    std::string call = name + "(" + args + ")";
+    // Reduce the result to at most four lanes so that it can feed the color output.
+    std::smatch shape;
     unsigned lanes = 1;
-    if (!resultType.empty() && resultType.back() >= '2' && resultType.back() <= '4')
-        lanes = unsigned(resultType.back() - '0');
-    std::string color = (language == ShaderLanguage::Glsl ? "vec4(" : "float4(") + call +
+    if (std::regex_match(resultType, shape, std::regex(R"([dbiu]?vec([234]))")) ||
+        std::regex_match(resultType, shape,
+                         std::regex(R"((?:float|half|double|int|uint|bool|min16float)([234]))")))
+        lanes = unsigned(shape.str(1)[0] - '0');
+    else if (std::regex_match(resultType, shape, std::regex(R"(d?mat([234])(?:x([234]))?)"))) {
+        call += "[0]"; // first column: matCxR has R rows
+        lanes = unsigned((shape[2].matched ? shape.str(2) : shape.str(1))[0] - '0');
+    } else if (std::regex_match(
+                   resultType, shape,
+                   std::regex(R"((?:float|half|double|int|uint|bool|min16float)[234]x([234]))"))) {
+        call += "[0]"; // first row: TRxC has C columns
+        lanes = unsigned(shape.str(1)[0] - '0');
+    }
+    std::string color = (glsl ? "vec4(" : "float4(") + call +
                         (lanes == 1   ? ", 0.0, 0.0, 1.0)"
                          : lanes == 2 ? ", 0.0, 1.0)"
                          : lanes == 3 ? ", 1.0)"
                                       : ")");
-    if (language == ShaderLanguage::Glsl)
-        return Callable{
-            name, "#version 450\n" + source + "\n" + declarations +
-                      "layout(location = 0) out vec4 cy_bridge_color;\nvoid main() { cy_bridge_color = " +
-                      color + "; }\n"};
-    return Callable{name, source + "\n" +
-                              (language == ShaderLanguage::Slang ? "[shader(\"fragment\")]\n" : "") +
-                              "float4 main(" + signature + ") : SV_Target0 { return " + color + "; }\n"};
+    if (glsl)
+        return Callable{name, "#version 450\n" + source +
+                                  "\nlayout(location = 0) in vec4 cy_bridge_seed;\n"
+                                  "layout(location = 0) out vec4 cy_bridge_color;\n"
+                                  "void main() { cy_bridge_color = " +
+                                  color + "; }\n"};
+    return Callable{
+        name, source + "\n" + (language == ShaderLanguage::Slang ? "[shader(\"fragment\")]\n" : "") +
+                  "float4 main(float4 cy_bridge_seed : TEXCOORD0) : SV_Target0 { return " + color + "; }\n"};
 }
 std::optional<std::string> extractCallable(const std::string &source, const std::string &name) {
     std::smatch match;
@@ -182,6 +190,11 @@ std::optional<std::string> ConverterBridge::transpile(std::string_view source, S
     }
     {
         std::lock_guard lock(mutex_);
+        // Another thread may have converted the same key meanwhile: keep a single entry.
+        if (auto it = cache_.find(hash); it != cache_.end())
+            for (const auto &entry : it->second)
+                if (entry.key == key)
+                    return entry.source;
         if (cache_.size() >= 1024)
             cache_.clear();
         cache_[hash].push_back({key, result.targetSource});

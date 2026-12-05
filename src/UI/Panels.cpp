@@ -154,8 +154,14 @@ void DrawGraphCanvas(EditorSession &s, ImVec2 size) {
         s.paletteOpen = true;
     }
     if (s.canvas.focused && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput) {
-        if (ImGui::IsKeyPressed(ImGuiKey_C, false))
-            ImGui::SetClipboardText(s.copySelection().c_str());
+        if (ImGui::IsKeyPressed(ImGuiKey_C, false)) {
+            // An exception must not escape the ImGui frame (e.g. a non-finite value cannot be serialized).
+            try {
+                ImGui::SetClipboardText(s.copySelection().c_str());
+            } catch (const std::exception &e) {
+                s.lastError = e.what();
+            }
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) {
             const char *text = ImGui::GetClipboardText();
             if (text && std::string_view(text).starts_with("CyNodalGraphShader\n")) {
@@ -229,6 +235,18 @@ void DrawGraphCanvas(EditorSession &s, ImVec2 size) {
                 return std::find(edit.removeReroutes.begin(), edit.removeReroutes.end(), reroute.id) !=
                        edit.removeReroutes.end();
             });
+        });
+    // Context-menu "Add comment group" and link double-click/"Add reroute" report new items here.
+    if (!edit.created.groups.empty() || !edit.created.reroutes.empty())
+        s.edit([&](NodeGraph &g) {
+            for (const auto &group : edit.created.groups)
+                g.groups.push_back(
+                    {group.id, group.label, group.position.x, group.position.y, group.size.x, group.size.y});
+            for (const auto &r : edit.created.reroutes)
+                if (std::any_of(g.links.begin(), g.links.end(),
+                                [&](const Link &l) { return l.id == r.link; }))
+                    g.reroutes.push_back({r.id, r.link, r.position.x, r.position.y});
+            g.restoreNextId(std::max(g.nextId(), uiId));
         });
     if (edit.groups.committed())
         s.edit([&](NodeGraph &g) {

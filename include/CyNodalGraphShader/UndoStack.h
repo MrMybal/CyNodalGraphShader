@@ -1,6 +1,8 @@
 #pragma once
 #include "Graph.h"
 #include <functional>
+#include <memory>
+#include <vector>
 
 namespace CyNodalGraphShader {
 class ICommand {
@@ -11,11 +13,28 @@ class ICommand {
 };
 class CommandStack {
   public:
+    CommandStack() = default;
+    // Snapshot commands refer to the edited graph; the stack is tied to one document.
+    CommandStack(const CommandStack &) = delete;
+    CommandStack &operator=(const CommandStack &) = delete;
+    // Oldest commands are discarded beyond this count (each snapshot holds two graph copies). 0 = unlimited.
+    std::size_t capacity = 512;
     void execute(std::unique_ptr<ICommand> cmd) {
         cmd->redo();
         commands_.erase(commands_.begin() + static_cast<std::ptrdiff_t>(cursor_), commands_.end());
         commands_.push_back(std::move(cmd));
         ++cursor_;
+        if (capacity && commands_.size() > capacity) {
+            const auto excess = commands_.size() - capacity;
+            commands_.erase(commands_.begin(), commands_.begin() + static_cast<std::ptrdiff_t>(excess));
+            cursor_ -= excess;
+        }
+        ++revision_;
+    }
+    // Forget the history, e.g. after loading another document into the edited graph.
+    void clear() {
+        commands_.clear();
+        cursor_ = 0;
         ++revision_;
     }
     void edit(NodeGraph &graph, const std::function<void(NodeGraph &)> &mutation) {

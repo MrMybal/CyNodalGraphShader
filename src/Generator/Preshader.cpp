@@ -7,6 +7,21 @@ namespace {
 bool cpuSupported(Op op) {
     return (op >= Op::Add && op <= Op::Fma) && op != Op::Conversion;
 }
+// Some valid shapes (truncating Cast, splat Construct, matrix-vector products) have no CPU
+// implementation. Probe the operation with in-domain operands (all ones) so that only shapes the
+// evaluator supports are hoisted; otherwise evaluate() would throw for every parameter set.
+bool cpuShapeSupported(const IrModule &m, const Instruction &i) {
+    std::vector<Value> probe;
+    for (auto a : i.args) {
+        const auto &t = m.at(a).type;
+        Value v;
+        v.size = static_cast<std::uint8_t>(t.lanes());
+        for (std::size_t k = 0; k < t.lanes(); ++k)
+            v.data[k] = 1;
+        probe.push_back(v);
+    }
+    return evaluateOperation(i.op, i.type, probe, i.symbol).has_value();
+}
 } // namespace
 std::map<std::string, Value>
 PreshaderProgram::evaluate(const std::map<std::string, Value> &parameters) const {
@@ -54,7 +69,8 @@ PreshaderProgram extractPreshader(IrModule &m) {
             const auto &i = m.at(s.value);
             if (i.pure && i.type.numeric() && i.type.base != BaseType::Half &&
                 i.frequency <= Frequency::Uniform &&
-                (i.op == Op::Constant || i.op == Op::Uniform || cpuSupported(i.op)) &&
+                (i.op == Op::Constant || i.op == Op::Uniform ||
+                 (cpuSupported(i.op) && cpuShapeSupported(m, i))) &&
                 std::all_of(i.args.begin(), i.args.end(), [&](ValueId a) { return candidates.contains(a); }))
                 candidates.insert(i.id);
         }

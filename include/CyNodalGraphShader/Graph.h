@@ -75,6 +75,8 @@ class NodeGraph {
     NodeGraph(NodeGraph &&) noexcept = default;
     NodeGraph &operator=(NodeGraph &&) noexcept = default;
     std::uint64_t allocateId() {
+        if (nextId_ == UINT64_MAX)
+            throw std::overflow_error("Graph ID space exhausted");
         return nextId_++;
     }
     std::uint64_t nextId() const {

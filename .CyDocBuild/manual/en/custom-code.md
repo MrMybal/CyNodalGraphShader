@@ -5,7 +5,7 @@ description: Author language variants, expose external functions and optionally 
 section: Guides
 parent: generation
 order: 33
-revision: 1
+revision: 2
 ---
 
 ## Author a node {#variants}
@@ -36,6 +36,6 @@ An `Op::LibraryCall` node uses the descriptor ID as its `symbol`. The generator 
 
 Enable `CYNODALGRAPH_ENABLE_CONVERTER_BRIDGE` and supply `CYSHADERCONVERTER_DIR` or its installed CMake package. Create a `ConverterBridge` with a shared CyShaderConverter instance and assign it to `generator.converter`.
 
-When a target-language body is absent, the bridge wraps supported numeric helpers in a shader, converts that shader and retains the callable helper. Successful conversions use a bounded XXH64 cache with full-key collision checks. Complete shader source can also be passed directly to the bridge.
+When a target-language body is absent, the bridge wraps supported numeric helpers in a shader, converts that shader and retains the callable helper. Arguments of any numeric scalar, vector or matrix type, including booleans, are accepted. Successful conversions use a bounded XXH64 cache with full-key collision checks. Complete shader source can also be passed directly to the bridge.
 
-Conversion still depends on the available compiler backends and on preservation of the helper's callable signature. Unsupported resources, dependencies or signatures produce a diagnostic asking for a manual language variant. The bridge never silently substitutes unrelated code.
+Conversion still depends on the available compiler backends and on preservation of the helper's callable signature. Unsupported resources, dependencies or signatures produce a diagnostic asking for a manual language variant. Converter messages are reported in the generation diagnostics and attributed to the custom node. The bridge never silently substitutes unrelated code.

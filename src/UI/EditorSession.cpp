@@ -1,6 +1,7 @@
 #include <CyNodalGraphShader/Serialization.h>
 #include <CyNodalGraphShader/UI/EditorSession.h>
 #include <cmath>
+#include <set>
 
 namespace CyNodalGraphShader::UI {
 void EditorSession::edit(const std::function<void(NodeGraph &)> &mutation) {
@@ -40,6 +41,26 @@ std::string EditorSession::copySelection() const {
         return std::find(canvas.selectedGroups.begin(), canvas.selectedGroups.end(), group.id) ==
                canvas.selectedGroups.end();
     });
+    // Keep only the variables and subgraphs the copied nodes use; pasting duplicates everything kept.
+    std::set<VariableId> usedVariables;
+    std::set<std::string> usedSubgraphs;
+    std::vector<const NodeGraph *> pending{&fragment};
+    while (!pending.empty()) {
+        const auto *current = pending.back();
+        pending.pop_back();
+        for (const auto &[id, node] : current->nodes) {
+            (void)id;
+            if (current == &fragment && node.variable)
+                usedVariables.insert(node.variable);
+            if (node.op == Op::Subgraph && fragment.subgraphs.contains(node.symbol) &&
+                usedSubgraphs.insert(node.symbol).second && fragment.subgraphs.at(node.symbol))
+                pending.push_back(fragment.subgraphs.at(node.symbol).get());
+        }
+    }
+    std::erase_if(fragment.variables,
+                  [&](const auto &entry) { return !usedVariables.contains(entry.first); });
+    std::erase_if(fragment.subgraphs,
+                  [&](const auto &entry) { return !usedSubgraphs.contains(entry.first); });
     return "CyNodalGraphShader\n" + serialize(fragment);
 }
 std::vector<NodeId> EditorSession::paste(std::string_view text) {

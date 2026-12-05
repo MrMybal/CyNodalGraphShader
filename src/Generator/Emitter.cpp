@@ -162,6 +162,14 @@ class Emitter {
                 return text;
         }
         auto binary = [&](const char *op) { return "(" + a.at(0) + " " + op + " " + a.at(1) + ")"; };
+        auto argType = [&](std::size_t k) { return m.at(i.args.at(k)).type; };
+        // GLSL has no vector `?:`, `&&`, `||` or `!`: use the component-wise built-ins instead.
+        auto glslBoolVector = glsl() && i.type.base == BaseType::Bool && i.type.rows > 1 && i.type.cols == 1;
+        auto boolMask = [&](const char *op) {
+            auto u = "uvec" + std::to_string(i.type.rows);
+            return "notEqual(" + u + "(" + a.at(0) + ") " + op + " " + u + "(" + a.at(1) + "), " + u +
+                   "(0u))";
+        };
         switch (i.op) {
         case Op::Constant:
             return literal(i.literal, i.type);
@@ -180,6 +188,9 @@ class Emitter {
         case Op::Subtract:
             return binary("-");
         case Op::Multiply:
+            // Op::Multiply is component-wise (HLSL `*`, CPU folding); GLSL `*` on matrices is a product.
+            if (glsl() && i.args.size() == 2 && argType(0).cols > 1 && argType(1).cols > 1)
+                return call("matrixCompMult", a);
             return binary("*");
         case Op::Divide:
             return binary("/");
@@ -190,9 +201,9 @@ class Emitter {
         case Op::Equal:
             return glsl() && i.type.rows > 1 ? call("equal", a) : binary("==");
         case Op::And:
-            return binary("&&");
+            return glslBoolVector ? boolMask("&") : binary("&&");
         case Op::Or:
-            return binary("||");
+            return glslBoolVector ? boolMask("|") : binary("||");
         case Op::BitAnd:
             return binary("&");
         case Op::BitOr:
@@ -202,10 +213,14 @@ class Emitter {
         case Op::ShiftLeft:
             return binary("<<");
         case Op::Negate:
-            return "(-" + a.at(0) + ")";
+            return "(-(" + a.at(0) + "))"; // a negative literal operand must not form `--`
         case Op::Not:
-            return "(!" + a.at(0) + ")";
+            return glslBoolVector ? call("not", a) : "(!" + a.at(0) + ")";
         case Op::Select:
+            if (glsl() && argType(0).rows > 1) // mix(false-value, true-value, bvec) selects per component
+                return call("mix", {a.at(2), a.at(1), a.at(0)});
+            if (slang() && argType(0).rows > 1) // Slang rejects the non-short-circuiting vector `?:`
+                return call("select", a);
             return "(" + a.at(0) + " ? " + a.at(1) + " : " + a.at(2) + ")";
         case Op::Cast: {
             const auto &from = m.at(i.args.at(0)).type;
@@ -214,6 +229,15 @@ class Emitter {
             return call(type(i.type), a);
         }
         case Op::Construct:
+            // Values are row-major (HLSL order); GLSL constructors fill columns. Build the transposed
+            // matrix from the same components, then transpose it.
+            if (glsl() && i.type.cols > 1 && std::all_of(i.args.begin(), i.args.end(), [&](ValueId v) {
+                    return m.at(v).type.cols == 1;
+                })) {
+                auto transposed = i.type;
+                std::swap(transposed.rows, transposed.cols);
+                return "transpose(" + call(type(transposed), a) + ")";
+            }
             return call(type(i.type), a);
         case Op::Swizzle:
             if (i.symbol.empty() || i.symbol.find_first_not_of("xyzw") != std::string::npos)
@@ -267,6 +291,10 @@ class Emitter {
         case Op::Normalize:
             return call("normalize", a);
         case Op::Fma:
+            // GLSL fma needs version 400 and floating-point operands.
+            if (glsl() && (options.glslFlavor == GlslFlavor::OpenGL330 ||
+                           (i.type.base != BaseType::Float && i.type.base != BaseType::Double)))
+                return "(" + a.at(0) + " * " + a.at(1) + " + " + a.at(2) + ")";
             return call(glsl() ? "fma" : "mad", a);
         case Op::MatrixMultiply:
             return glsl() ? binary("*") : call("mul", a);
@@ -570,9 +598,20 @@ class Emitter {
                             original += sourceEmitter.type(args[j]) + " a" + std::to_string(j);
                         }
                         original += ") {\n" + code + "\n}\n";
+                        const auto firstDiagnostic = result.diagnostics.size();
                         auto converted = converter->transpile(original, from, language, result.diagnostics);
-                        if (!converted)
-                            throw std::runtime_error("Custom code transpilation failed");
+                        // Attribute converter diagnostics to the custom node so editors can locate them.
+                        for (auto d = firstDiagnostic; d < result.diagnostics.size(); ++d)
+                            if (!result.diagnostics[d].node)
+                                result.diagnostics[d].node = i.source;
+                        if (!converted) {
+                            // Keep the converter's diagnostics: an exception would discard them.
+                            result.diagnostics.push_back({Severity::Error, "custom-code-transpile",
+                                                          "Custom code transpilation failed; supply a "
+                                                          "target-language variant",
+                                                          i.source, 0});
+                            continue;
+                        }
                         out += *converted;
                         continue;
                     }
@@ -881,6 +920,8 @@ class Emitter {
             vertexEmitter.resources = resources;
             auto companion = vertexEmitter.run();
             result.vertexSource = std::move(companion.source);
+            result.diagnostics.insert(result.diagnostics.end(), companion.diagnostics.begin(),
+                                      companion.diagnostics.end());
             // Report resources used exclusively by the vertex companion as well.
             for (const auto &binding : companion.bindings)
                 if (std::none_of(result.bindings.begin(), result.bindings.end(),

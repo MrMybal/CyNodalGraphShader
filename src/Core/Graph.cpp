@@ -1,5 +1,7 @@
 #include <CyNodalGraphShader/NodeRegistry.h>
 #include <functional>
+#include <set>
+#include <tuple>
 #include <unordered_set>
 
 namespace CyNodalGraphShader {
@@ -43,7 +45,7 @@ NodeGraph::NodeGraph(const NodeGraph &b)
     : name(b.name), mode(b.mode), entry(b.entry), nodes(b.nodes), links(b.links), groups(b.groups),
       reroutes(b.reroutes), variables(b.variables), outputs(b.outputs), nextId_(b.nextId_) {
     for (const auto &[key, graph] : b.subgraphs)
-        subgraphs[key] = std::make_shared<NodeGraph>(*graph);
+        subgraphs[key] = graph ? std::make_shared<NodeGraph>(*graph) : nullptr;
 }
 NodeGraph &NodeGraph::operator=(const NodeGraph &b) {
     if (this != &b) {
@@ -135,6 +137,9 @@ bool NodeGraph::connect(NodeId source, NodeId target, std::size_t index, std::st
         return false;
     }
     auto pin = to.pins.at(index + 1).id;
+    for (const auto &link : links)
+        if (link.to == pin)
+            std::erase_if(reroutes, [&](const Reroute &r) { return r.link == link.id; });
     std::erase_if(links, [&](const Link &link) { return link.to == pin; });
     links.push_back({allocateId(), from.pins.front().id, pin});
     to.inputs[index] = source;
@@ -189,6 +194,9 @@ void NodeGraph::remove(NodeId id) {
         (void)key;
         if (n.next == id)
             n.next = 0;
+        for (auto &input : n.inputs)
+            if (input == id)
+                input = 0;
         for (auto &b : n.branches)
             if (b == id)
                 b = 0;
@@ -406,9 +414,12 @@ std::vector<Diagnostic> validateGraph(const NodeGraph &g, const GraphConstraintP
             visit(id);
     }
     std::unordered_set<NodeId> active;
+    // A region may be reached through many paths (e.g. chains of If joining on one node): a completed
+    // (node, depth, switch) state yields the same diagnostics again, so it is visited only once.
+    std::set<std::tuple<NodeId, std::uint32_t, bool>> done;
     std::function<void(NodeId, std::uint32_t, bool)> exec = [&](NodeId id, std::uint32_t depth,
                                                                 bool inSwitch) {
-        if (!id || !g.nodes.contains(id))
+        if (!id || !g.nodes.contains(id) || done.contains({id, depth, inSwitch}))
             return;
         if (!active.insert(id).second) {
             error("exec-cycle", "Execution cycle: use a structured loop", id);
@@ -424,6 +435,7 @@ std::vector<Diagnostic> validateGraph(const NodeGraph &g, const GraphConstraintP
             exec(b, depth + (loop ? 1u : 0u), inSwitch || n.op == Op::Switch);
         exec(n.next, depth, inSwitch);
         active.erase(id);
+        done.insert({id, depth, inSwitch});
     };
     exec(g.entry, 0, false);
     return d;

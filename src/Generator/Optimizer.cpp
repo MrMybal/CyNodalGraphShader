@@ -109,7 +109,9 @@ bool simplify(IrModule &m, const OptimizationOptions &options, OptimizationStats
             else if (scalar(i.args[1], 0))
                 replacement = i.args[0];
         }
-        if (i.op == Op::Select && i.args.size() == 3 && m.at(i.args[0]).op == Op::Constant)
+        // Only a uniform condition selects a whole operand; mixed vector conditions stay per component.
+        if (i.op == Op::Select && i.args.size() == 3 && m.at(i.args[0]).op == Op::Constant &&
+            (scalar(i.args[0], 0) || scalar(i.args[0], 1)))
             replacement = i.args[scalar(i.args[0], 0) ? 2 : 1];
         if (options.allowUnsafeAlgebra && i.op == Op::Lerp && i.args.size() == 3) {
             if (scalar(i.args[2], 0))
@@ -152,6 +154,13 @@ bool simplify(IrModule &m, const OptimizationOptions &options, OptimizationStats
                 if (m.at(i.args[side]).op == Op::Multiply) {
                     auto mul = m.at(i.args[side]);
                     auto other = i.args[1 - side];
+                    // fma/mad need floating-point operands of one shape (no scalar broadcast).
+                    const bool floating = i.type.base == BaseType::Float || i.type.base == BaseType::Double ||
+                                          i.type.base == BaseType::Half;
+                    if (!floating || i.type.cols != 1 || mul.args.size() != 2 ||
+                        m.at(mul.args[0]).type != i.type || m.at(mul.args[1]).type != i.type ||
+                        m.at(other).type != i.type)
+                        continue;
                     i.op = Op::Fma;
                     i.args = {mul.args[0], mul.args[1], other};
                     changed = true;

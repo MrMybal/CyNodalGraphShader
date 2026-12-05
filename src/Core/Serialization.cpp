@@ -233,9 +233,26 @@ NodeGraph graphRead(const Json &j, unsigned depth) {
         for (const auto &p : n.pins)
             pinIds.insert(p.id);
     }
-    for (const auto &link : g.links)
+    std::set<PinId> outputPins, linkedInputs;
+    for (const auto &[id, n] : g.nodes) {
+        (void)id;
+        for (std::size_t i = 1; i < n.pins.size(); ++i)
+            if (n.pins[i].output)
+                throw std::runtime_error("Inconsistent node pins");
+        outputPins.insert(n.pins.front().id);
+    }
+    std::set<std::uint64_t> linkIds;
+    for (const auto &link : g.links) {
         if (!pinIds.contains(link.from) || !pinIds.contains(link.to))
             throw std::runtime_error("Dangling link");
+        // Links go from a result pin to an input pin, and an input accepts a single link.
+        if (!outputPins.contains(link.from) || outputPins.contains(link.to) ||
+            !linkedInputs.insert(link.to).second)
+            throw std::runtime_error("Invalid link direction or duplicate input link");
+        linkIds.insert(link.id);
+    }
+    // Earlier versions could leave reroutes behind a replaced link; they are purely visual: drop them.
+    std::erase_if(g.reroutes, [&](const Reroute &r) { return !linkIds.contains(r.link); });
     return g;
 }
 } // namespace
